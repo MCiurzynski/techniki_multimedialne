@@ -14,7 +14,8 @@ from tkinter import font as tkfont
 
 from PIL import Image as PILImage, ImageOps, ImageTk
 
-from src.image import HistogramComparator, LBTComparator, LCVBPComparator, ORBComparator, PHashComparator
+from src.image import (HistogramComparator, LBTComparator, LCVBPComparator, ORBComparator, PHashComparator,
+                       CNNComparator, CNNFeatureExtractor)
 from src.metrics import Bhattacharyya, ChiSquare, Cosine, Euclidean, Hamming, Manhattan, Pearson
 
 
@@ -290,6 +291,39 @@ class PHash(Method):
                                              threshold=v["threshold"])), metric
 
 
+class _CNNFactory:
+    """Fabryka komparatorów z krokiem `prepare` – wątek roboczy ładuje model,
+    zanim zacznie liczyć postęp (pierwsze uruchomienie może pobierać wagi)."""
+
+    status = "Ładowanie modelu sieci…"
+
+    def __init__(self, metric, model, device):
+        self.metric, self.model, self.device = metric, model, device
+
+    def prepare(self):
+        CNNFeatureExtractor.get(self.model, self.device)
+
+    def __call__(self, path):
+        return CNNComparator(path, self.metric, model=self.model, device=self.device)
+
+
+class ResNet(Method):
+    title = "Sieć neuronowa (ResNet)"
+    description = ("Wytrenowana na ImageNet sieć ResNet jako ekstraktor cech – porównywane są wektory "
+                   "z przedostatniej warstwy (512 / 2048 wartości). Rozpoznaje podobną treść obrazu.")
+
+    def make_params(self):
+        return [
+            ChoiceParam("model", "Model", {name: name for name in CNNFeatureExtractor.MODELS}, "ResNet50"),
+            ChoiceParam("device", "Urządzenie", {"Auto": "auto", "GPU (CUDA)": "cuda", "CPU": "cpu"}, "Auto"),
+            ChoiceParam("metric", "Metryka", _metric_options(Cosine(), Euclidean(), Manhattan()), "Cosine"),
+        ]
+
+    def make_factory(self):
+        v = self.values()
+        return _CNNFactory(v["metric"], v["model"], v["device"]), v["metric"]
+
+
 # ==========================================
 # 3. NARZĘDZIA
 # ==========================================
@@ -369,7 +403,7 @@ class SimilarImagesApp:
         self._query_photo = None
         self._search = None
 
-        self.methods = {m.title: m for m in (Histogram(), LBT(), LCVBP(), ORB(), PHash())}
+        self.methods = {m.title: m for m in (Histogram(), LBT(), LCVBP(), ORB(), PHash(), ResNet())}
 
         self._setup_style()
         self._build_ui()
@@ -640,7 +674,7 @@ class SimilarImagesApp:
                                               f"({', '.join(IMAGE_EXTENSIONS)}).")
             return
         self.folder = folder
-        self.all_images = [os.path.join(folder, f) for f in files]
+        self.all_images = [os.path.normpath(os.path.join(folder, f)) for f in files]
         self._reset_results()
         if self.query_path and not os.path.exists(self.query_path):
             self.set_query(None)
@@ -957,6 +991,15 @@ class SimilarImagesApp:
 
     @staticmethod
     def _search_worker(factory, query_path, paths, cancel, out):
+        prepare = getattr(factory, "prepare", None)
+        if prepare:  # np. załadowanie modelu sieci neuronowej
+            out.put(("status", getattr(factory, "status", "Przygotowanie…")))
+            try:
+                prepare()
+            except Exception as e:
+                out.put(("error", f"Nie udało się przygotować metody:\n{e}"))
+                return
+            out.put(("ready",))
         try:
             base = factory(query_path)
         except Exception as e:
@@ -985,6 +1028,11 @@ class SimilarImagesApp:
                 msg = s["queue"].get_nowait()
                 if msg[0] == "progress":
                     s["done_count"] = msg[1]
+                elif msg[0] == "status":
+                    s["status"] = msg[1]
+                elif msg[0] == "ready":
+                    s["status"] = None
+                    s["start"] = time.perf_counter()  # czas pozostały szacujemy bez ładowania modelu
                 else:
                     done = msg
                     break
@@ -994,7 +1042,7 @@ class SimilarImagesApp:
         n, total = s.get("done_count", 0), s["total"]
         self.progress.config(value=n)
         elapsed = time.perf_counter() - s["start"]
-        text = f"Przetwarzanie: {n} / {total}"
+        text = s.get("status") or f"Przetwarzanie: {n} / {total}"
         if n and n < total and elapsed > 1:
             text += f"   ·   pozostało ok. {self._fmt_seconds(elapsed / n * (total - n))}"
         self.lbl_progress.config(text=text)

@@ -1,13 +1,39 @@
 from __future__ import annotations
+import threading
+
 import cv2
 import numpy as np
+from PIL import Image, ImageOps
+
+def read_image(path):
+    """Odpowiednik cv2.imread (obraz BGR uint8, orientacja wg EXIF).
+
+    - cv2.imread na Windows nie obsługuje ścieżek z polskimi znakami,
+    - libjpeg w OpenCV wypisuje na konsolę ostrzeżenia dla lekko niestandardowych
+      plików JPEG (np. z telefonów Samsung: „Invalid SOS parameters…”), mimo że
+      obraz dekoduje się poprawnie.
+    Dlatego dekodujemy przez Pillow (identyczne piksele, bez komunikatów),
+    a cv2.imdecode zostaje jako zapasowa ścieżka dla formatów, których Pillow nie czyta."""
+    try:
+        with Image.open(path) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            return np.ascontiguousarray(np.asarray(img)[:, :, ::-1])  # RGB -> BGR
+    except Exception:
+        pass
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
 
 class Comparator:
     def __init__(self, path):
-        self.image = cv2.imread(path)
-        # self.path = path
+        self.image = read_image(path)
         if self.image is None:
-            raise ValueError(f"Nie udało się wczytać obrazu ze ścieżki: {path}")
+            raise ValueError(f"Nie udało się wczytać obrazu: {path}")
 
     def compare(self, other):
         raise NotImplementedError()
@@ -288,3 +314,73 @@ class PHashComparator(Comparator):
 
     def compare(self, other):
         return self.comparator(self.phash(), other.phash())
+
+
+class CNNFeatureExtractor:
+    """Wytrenowana sieć konwolucyjna (torchvision) jako ekstraktor cech.
+
+    Ostatnia warstwa klasyfikacyjna (fc) jest zastępowana tożsamością, więc wyjściem
+    jest wektor z przedostatniej warstwy (global average pooling): 512 lub 2048 wartości.
+    Modele są ładowane raz i współdzielone między wyszukiwaniami."""
+
+    MODELS = {
+        "ResNet18": ("resnet18", "ResNet18_Weights"),
+        "ResNet34": ("resnet34", "ResNet34_Weights"),
+        "ResNet50": ("resnet50", "ResNet50_Weights"),
+        "ResNet101": ("resnet101", "ResNet101_Weights"),
+    }
+    _cache = {}
+    _lock = threading.Lock()
+
+    @classmethod
+    def get(cls, model_name, device="auto"):
+        import torch
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        elif device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("Wybrano GPU, ale CUDA nie jest dostępna – wybierz CPU lub Auto.")
+        key = (model_name, device)
+        with cls._lock:
+            if key not in cls._cache:
+                cls._cache[key] = cls(model_name, device)
+            return cls._cache[key]
+
+    def __init__(self, model_name, device):
+        import torch
+        from torchvision import models
+
+        fn_name, weights_name = self.MODELS[model_name]
+        weights = getattr(models, weights_name).DEFAULT
+        model = getattr(models, fn_name)(weights=weights)  # pierwsze użycie pobiera wagi
+        model.fc = torch.nn.Identity()
+        self.model = model.eval().to(device)
+        self.transform = weights.transforms()  # skalowanie, wycięcie 224×224, normalizacja ImageNet
+        self.device = device
+        self._torch = torch
+
+    def __call__(self, bgr_image):
+        torch = self._torch
+        rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
+        x = torch.from_numpy(rgb).permute(2, 0, 1).to(self.device)  # HWC uint8 -> CHW
+        x = self.transform(x).unsqueeze(0)
+        with torch.inference_mode():
+            features = self.model(x)
+        return features.squeeze(0).float().cpu().numpy()
+
+
+class CNNComparator(Comparator):
+    def __init__(self, path, comparator, model="ResNet50", device="auto"):
+        super().__init__(path)
+        self.comparator = comparator
+        self.model = model
+        self.device = device
+        self._features = None
+
+    def features(self):
+        if self._features is None:
+            self._features = CNNFeatureExtractor.get(self.model, self.device)(self.image)
+            self.image = None  # obraz nie jest już potrzebny
+        return self._features
+
+    def compare(self, other):
+        return self.comparator(self.features(), other.features())
