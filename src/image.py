@@ -233,3 +233,58 @@ class ORBComparator(Comparator):
         if self.normalize:
             return count / min(len(kp1), len(kp2))
         return float(count)
+
+
+def dct_matrix(n):
+    """Macierz ortonormalnej transformaty DCT-II rozmiaru n×n (implementacja własna).
+
+    C[k, i] = a(k) * cos(pi * (2i + 1) * k / (2n)),  a(0) = sqrt(1/n),  a(k>0) = sqrt(2/n)"""
+    k = np.arange(n).reshape(-1, 1)
+    i = np.arange(n).reshape(1, -1)
+    c = np.cos(np.pi * (2 * i + 1) * k / (2 * n))
+    c[0, :] *= np.sqrt(1.0 / n)
+    c[1:, :] *= np.sqrt(2.0 / n)
+    return c
+
+
+class PHashComparator(Comparator):
+    """Haszowanie percepcyjne (pHash) – implementacja własna z 2D DCT.
+
+    1. skala szarości i zmniejszenie do (hash_size*factor)², 2. dwuwymiarowa DCT,
+    3. pozostawienie bloku hash_size×hash_size niskich częstotliwości,
+    4. bit = współczynnik > mediana (lub średnia) bloku bez składowej stałej."""
+
+    _dct_cache = {}
+
+    def __init__(self, path, comparator, hash_size=8, factor=4, threshold="median"):
+        super().__init__(path)
+        self.comparator = comparator
+        self.hash_size = hash_size
+        self.size = hash_size * factor
+        self.threshold = threshold
+        self._hash = None
+
+    @classmethod
+    def _dct(cls, n):
+        if n not in cls._dct_cache:
+            cls._dct_cache[n] = dct_matrix(n)
+        return cls._dct_cache[n]
+
+    def phash(self):
+        if self._hash is None:
+            gray = cv2.cvtColor(self.image, cv2.COLOR_BGR2GRAY)
+            small = cv2.resize(gray, (self.size, self.size), interpolation=cv2.INTER_AREA).astype(np.float64)
+
+            # 2D DCT jako złożenie dwóch transformacji 1D: D = C · X · Cᵀ
+            c = self._dct(self.size)
+            coeffs = c @ small @ c.T
+
+            low = coeffs[:self.hash_size, :self.hash_size].flatten()
+            ac = low[1:]  # składowa stała (DC) zależy tylko od jasności – pomijamy przy progu
+            thr = np.median(ac) if self.threshold == "median" else np.mean(ac)
+            self._hash = (low > thr).astype(np.uint8)
+            self.image = None  # obraz nie jest już potrzebny
+        return self._hash
+
+    def compare(self, other):
+        return self.comparator(self.phash(), other.phash())

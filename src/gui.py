@@ -14,8 +14,8 @@ from tkinter import font as tkfont
 
 from PIL import Image as PILImage, ImageOps, ImageTk
 
-from src.image import HistogramComparator, LBTComparator, LCVBPComparator, ORBComparator
-from src.metrics import Bhattacharyya, ChiSquare, Cosine, Euclidean, Manhattan, Pearson
+from src.image import HistogramComparator, LBTComparator, LCVBPComparator, ORBComparator, PHashComparator
+from src.metrics import Bhattacharyya, ChiSquare, Cosine, Euclidean, Hamming, Manhattan, Pearson
 
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
@@ -271,6 +271,25 @@ class ORB(Method):
         return (lambda path: ORBComparator(path, **kwargs)), score
 
 
+class PHash(Method):
+    title = "Haszowanie percepcyjne (pHash)"
+    description = ("Obraz zmniejszony do kwadratu i przekształcony DCT; niskie częstotliwości porównane z "
+                   "medianą dają krótki hash binarny. Wynik: odległość Hamminga (liczba różnych bitów).")
+
+    def make_params(self):
+        return [
+            IntParam("hash_size", "Rozmiar hasha (N)", 8, 4, 32),
+            IntParam("factor", "Nadpróbkowanie DCT", 4, 1, 8),
+            ChoiceParam("threshold", "Próg", {"Mediana": "median", "Średnia": "mean"}, "Mediana"),
+        ]
+
+    def make_factory(self):
+        v = self.values()
+        metric = Hamming()
+        return (lambda path: PHashComparator(path, metric, hash_size=v["hash_size"], factor=v["factor"],
+                                             threshold=v["threshold"])), metric
+
+
 # ==========================================
 # 3. NARZĘDZIA
 # ==========================================
@@ -350,7 +369,7 @@ class SimilarImagesApp:
         self._query_photo = None
         self._search = None
 
-        self.methods = {m.title: m for m in (Histogram(), LBT(), LCVBP(), ORB())}
+        self.methods = {m.title: m for m in (Histogram(), LBT(), LCVBP(), ORB(), PHash())}
 
         self._setup_style()
         self._build_ui()
