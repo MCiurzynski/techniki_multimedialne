@@ -2,10 +2,10 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-class Image:
+class Comparator:
     def __init__(self, path):
         self.image = cv2.imread(path)
-        self.path = path
+        # self.path = path
         if self.image is None:
             raise ValueError(f"Nie udało się wczytać obrazu ze ścieżki: {path}")
 
@@ -13,16 +13,17 @@ class Image:
         raise NotImplementedError()
 
 
-class HistogramImage(Image):
-    def __init__(self, path, comparator):
+class HistogramComparator(Comparator):
+    def __init__(self, path, comparator, bins=(50, 60)):
         super().__init__(path)
         self.hist = None
         self.comparator = comparator
+        self.bins = bins
 
     def histogram(self):
         if self.hist is None:
             hsv = cv2.cvtColor(self.image, cv2.COLOR_BGR2HSV)
-            self.hist = cv2.calcHist([hsv], [0, 1], None, [50, 60], [0, 180, 0, 256]).flatten()
+            self.hist = cv2.calcHist([hsv], [0, 1], None, self.bins, [0, 180, 0, 256]).flatten()
             cv2.normalize(self.hist, self.hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
             
         return self.hist
@@ -33,7 +34,7 @@ class HistogramImage(Image):
         return score
 
 
-class LBTImage(Image):
+class LBTComparator(Comparator):
     def __init__(self, path, comparator, R=1, P=8, resize=(256, 256), field=(16, 16)):
         super().__init__(path)
         self.lbt_hist = None
@@ -96,7 +97,7 @@ class LBTImage(Image):
         return score
 
         
-class LCVBPImage(Image):
+class LCVBPComparator(Comparator):
     def __init__(self, path, comparator, R=1, P=8, resize=(512, 512), field=(16, 16)):
         super().__init__(path)
         self.lcvbp_hist = None
@@ -178,3 +179,57 @@ class LCVBPImage(Image):
         other_histogram = other.lcvbp()
         score = self.comparator(self.lcvbp(), other_histogram)
         return score
+
+class ORBComparator(Comparator):
+    """Punkty kluczowe ORB + Brute-Force Matcher (odległość Hamminga).
+
+    Wynik to liczba poprawnych dopasowań (test Lowe'a, opcjonalnie weryfikacja
+    geometryczna RANSAC) lub ich udział względem mniejszej liczby punktów."""
+
+    def __init__(self, path, n_features=1000, max_size=640, ratio=0.75, ransac=True, normalize=False):
+        super().__init__(path)
+        self.n_features = n_features
+        self.max_size = max_size
+        self.ratio = ratio
+        self.ransac = ransac
+        self.normalize = normalize
+        self._features = None
+
+    def features(self):
+        if self._features is None:
+            gray = cv2.cvtColor(self.image, cv2.COLOR_BGR2GRAY)
+            # Skalowanie do wspólnego rozmiaru – szybciej i porównywalna skala cech
+            h, w = gray.shape
+            scale = self.max_size / max(h, w)
+            if scale < 1:
+                gray = cv2.resize(gray, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+            orb = cv2.ORB_create(nfeatures=self.n_features)
+            keypoints, descriptors = orb.detectAndCompute(gray, None)
+            self._features = (keypoints, descriptors)
+            self.image = None  # obraz nie jest już potrzebny
+        return self._features
+
+    def compare(self, other):
+        kp1, des1 = self.features()
+        kp2, des2 = other.features()
+        if des1 is None or des2 is None or len(kp1) < 2 or len(kp2) < 2:
+            return 0.0
+
+        matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        pairs = matcher.knnMatch(des1, des2, k=2)
+        # Test Lowe'a: najlepsze dopasowanie wyraźnie lepsze od drugiego
+        good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < self.ratio * p[1].distance]
+        count = len(good)
+
+        if self.ransac:
+            if count < 4:  # homografia wymaga min. 4 par punktów
+                count = 0
+            else:
+                src = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+                dst = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+                _, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+                count = int(mask.sum()) if mask is not None else 0
+
+        if self.normalize:
+            return count / min(len(kp1), len(kp2))
+        return float(count)
