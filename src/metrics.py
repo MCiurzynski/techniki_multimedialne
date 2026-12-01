@@ -55,9 +55,9 @@ class ChiSquare(Metric):
         return False
     def __call__(self, hist, other_hist):
         diff_sq = (hist - other_hist) ** 2
-        # Dzielimy tylko tam, gdzie hist != 0, w przeciwnym razie wpisujemy 0
+        total = hist + other_hist
         with np.errstate(divide="ignore", invalid="ignore"):
-            result = np.where(hist != 0, diff_sq / hist, 0.0)
+            result = np.where(total != 0, diff_sq / total, 0.0)
         return float(np.sum(result))
     def name(self):
         return 'ChiSquare'

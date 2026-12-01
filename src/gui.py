@@ -14,7 +14,7 @@ from tkinter import font as tkfont
 
 from PIL import Image as PILImage, ImageOps, ImageTk
 
-from src.image import (HistogramComparator, LBTComparator, LCVBPComparator, ORBComparator, PHashComparator,
+from src.image import (HistogramComparator, LBPComparator, ORBComparator, PHashComparator,
                        CNNComparator, CNNFeatureExtractor)
 from src.metrics import Bhattacharyya, ChiSquare, Cosine, Euclidean, Hamming, Manhattan, Pearson
 
@@ -38,7 +38,6 @@ COLORS = {
 
 
 def enable_hidpi():
-    """Ostre renderowanie na ekranach ze skalowaniem (Windows). Wywołać przed tk.Tk()."""
     if sys.platform == "win32":
         try:
             import ctypes
@@ -46,10 +45,6 @@ def enable_hidpi():
         except Exception:
             pass
 
-
-# ==========================================
-# 1. PARAMETRY METOD
-# ==========================================
 
 class ParamError(ValueError):
     pass
@@ -66,9 +61,6 @@ def _parse_int(text, label, lo, hi):
 
 
 class Param:
-    """Pojedynczy parametr metody. Zmienne Tk są trwałe, więc wartości
-    nie resetują się przy przełączaniu metod."""
-
     def __init__(self, key, label):
         self.key = key
         self.label = label
@@ -83,7 +75,7 @@ class Param:
     def _spinbox(parent, var, lo, hi, step):
         value = var.get()
         sb = ttk.Spinbox(parent, from_=lo, to=hi, increment=step, textvariable=var, width=6, justify="right")
-        var.set(value)  # Spinbox potrafi nadpisać wartość dolną granicą zakresu
+        var.set(value)
         return sb
 
 
@@ -153,17 +145,35 @@ class ChoiceParam(Param):
         return self.options[self._var.get()]
 
 
+class DeviceParam(ChoiceParam):
+    def __init__(self, key, label):
+        super().__init__(key, label, None, None)
+
+    def _ensure(self):
+        if self.options is None:
+            try:
+                import warnings
+                import torch
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    cuda = torch.cuda.is_available()
+            except Exception:
+                cuda = False
+            if cuda:
+                self.options = {"Auto": "auto", "GPU (CUDA)": "cuda", "CPU": "cpu"}
+                self.default = "Auto"
+            else:
+                self.options = {"CPU": "cpu"}
+                self.default = "CPU"
+        super()._ensure()
+
+
 def _metric_options(*metrics):
     return {m.name(): m for m in metrics}
 
 
-# ==========================================
-# 2. METODY WYSZUKIWANIA
-# ==========================================
-
 class Method:
     title = ""
-    description = ""
 
     def __init__(self):
         self.params = self.make_params()
@@ -179,20 +189,17 @@ class Method:
         return {p.key: p.get() for p in self.params}
 
     def make_factory(self):
-        """Waliduje parametry i zwraca (fabryka: ścieżka -> Comparator, metryka).
-        Wywoływane w wątku GUI, fabryka może być użyta w wątku roboczym."""
         raise NotImplementedError()
 
 
 class Histogram(Method):
     title = "Histogram kolorów"
-    description = "Porównuje rozkład barw obrazów (histogram 2D odcień × nasycenie w przestrzeni HSV)."
 
     def make_params(self):
         return [
             ChoiceParam("metric", "Metryka",
-                        _metric_options(Pearson(), ChiSquare(), Bhattacharyya(), Cosine(), Euclidean(), Manhattan()),
-                        "Pearson"),
+                        _metric_options(Bhattacharyya(), Pearson(), ChiSquare(), Cosine(), Euclidean(), Manhattan()),
+                        "Bhattacharyya"),
             SizeParam("bins", "Przedziały H × S", (50, 60), 1, 256),
         ]
 
@@ -202,8 +209,8 @@ class Histogram(Method):
         return (lambda path: HistogramComparator(path, metric, bins=bins)), metric
 
 
-class _LocalPatternMethod(Method):
-    comparator_cls = None
+class LBP(Method):
+    title = "Tekstura (LBP)"
 
     def make_params(self):
         return [
@@ -221,25 +228,12 @@ class _LocalPatternMethod(Method):
         (rw, rh), (fw, fh) = v["resize"], v["field"]
         if rw % fw or rh % fh:
             raise ParamError(f"Rozmiar obrazu ({rw}×{rh}) musi być podzielny przez rozmiar komórki ({fw}×{fh}).")
-        cls, metric = self.comparator_cls, v["metric"]
-        return (lambda path: cls(path, metric, R=v["R"], P=v["P"], resize=v["resize"], field=v["field"])), metric
-
-
-class LBT(_LocalPatternMethod):
-    title = "Tekstura (LBP)"
-    description = "Local Binary Patterns na obrazie w skali szarości – histogramy wzorców liczone w komórkach siatki."
-    comparator_cls = LBTComparator
-
-
-class LCVBP(_LocalPatternMethod):
-    title = "Tekstura kolorowa (LCVBP)"
-    description = "Wzorce binarne liczone dla normy wektora koloru oraz stosunków kanałów RGB (odporne na oświetlenie)."
-    comparator_cls = LCVBPComparator
+        metric = v["metric"]
+        return (lambda path: LBPComparator(path, metric, R=v["R"], P=v["P"], resize=v["resize"],
+                                           field=v["field"])), metric
 
 
 class ScoreKind:
-    """Opis wyniku dla metod, które nie używają metryki z src.metrics (np. ORB)."""
-
     def __init__(self, name, higher_is_better=True):
         self._name, self._reverse = name, higher_is_better
 
@@ -252,8 +246,6 @@ class ScoreKind:
 
 class ORB(Method):
     title = "Punkty kluczowe (ORB)"
-    description = ("Detekcja punktów kluczowych ORB i dopasowanie deskryptorów binarnych (Brute-Force, "
-                   "odległość Hamminga). Niezmiennicze względem obrotu – wynik to liczba poprawnych dopasowań.")
 
     def make_params(self):
         return [
@@ -274,8 +266,6 @@ class ORB(Method):
 
 class PHash(Method):
     title = "Haszowanie percepcyjne (pHash)"
-    description = ("Obraz zmniejszony do kwadratu i przekształcony DCT; niskie częstotliwości porównane z "
-                   "medianą dają krótki hash binarny. Wynik: odległość Hamminga (liczba różnych bitów).")
 
     def make_params(self):
         return [
@@ -292,9 +282,6 @@ class PHash(Method):
 
 
 class _CNNFactory:
-    """Fabryka komparatorów z krokiem `prepare` – wątek roboczy ładuje model,
-    zanim zacznie liczyć postęp (pierwsze uruchomienie może pobierać wagi)."""
-
     status = "Ładowanie modelu sieci…"
 
     def __init__(self, metric, model, device):
@@ -309,13 +296,11 @@ class _CNNFactory:
 
 class ResNet(Method):
     title = "Sieć neuronowa (ResNet)"
-    description = ("Wytrenowana na ImageNet sieć ResNet jako ekstraktor cech – porównywane są wektory "
-                   "z przedostatniej warstwy (512 / 2048 wartości). Rozpoznaje podobną treść obrazu.")
 
     def make_params(self):
         return [
             ChoiceParam("model", "Model", {name: name for name in CNNFeatureExtractor.MODELS}, "ResNet50"),
-            ChoiceParam("device", "Urządzenie", {"Auto": "auto", "GPU (CUDA)": "cuda", "CPU": "cpu"}, "Auto"),
+            DeviceParam("device", "Urządzenie"),
             ChoiceParam("metric", "Metryka", _metric_options(Cosine(), Euclidean(), Manhattan()), "Cosine"),
         ]
 
@@ -324,15 +309,11 @@ class ResNet(Method):
         return _CNNFactory(v["metric"], v["model"], v["device"]), v["metric"]
 
 
-# ==========================================
-# 3. NARZĘDZIA
-# ==========================================
-
 def format_score(value):
     if value is None or not isinstance(value, (int, float)) or not math.isfinite(value):
         return "—"
     a = abs(value)
-    if float(value).is_integer() and (a >= 1 or a == 0):  # np. liczba dopasowań ORB
+    if float(value).is_integer() and (a >= 1 or a == 0):
         return str(int(value))
     if a >= 1000:
         return f"{value:,.0f}".replace(",", " ")
@@ -351,19 +332,15 @@ def same_file(a, b):
 
 def open_with_system(path):
     if sys.platform == "win32":
-        os.startfile(path)  # noqa: S606
+        os.startfile(path)
     elif sys.platform == "darwin":
         subprocess.Popen(["open", path])
     else:
         subprocess.Popen(["xdg-open", path])
 
 
-# ==========================================
-# 4. INTERFEJS GRAFICZNY (GUI)
-# ==========================================
-
 class SimilarImagesApp:
-    THUMB = 112          # rozmiar miniatury w punktach (przed skalowaniem DPI)
+    THUMB = 112
     PAGE_SIZE = 30
     THUMB_CACHE_LIMIT = 600
 
@@ -379,14 +356,13 @@ class SimilarImagesApp:
         root.minsize(int(1000 * self.scale), int(620 * self.scale))
         root.configure(bg=COLORS["bg"])
 
-        # Stan aplikacji
         self.folder = None
-        self.all_images = []      # wszystkie obrazy w folderze (alfabetycznie)
-        self.images = []          # aktualna kolejność w galerii (alfabetyczna lub wg wyników)
-        self.scores = {}          # ścieżka -> wynik
-        self.ranks = {}           # ścieżka -> pozycja w rankingu
+        self.all_images = []
+        self.images = []
+        self.scores = {}
+        self.ranks = {}
         self.failed = set()
-        self.results_info = None  # opis ostatniego wyszukiwania
+        self.results_info = None
         self.query_path = None
         self.preview_path = None
         self.page = 0
@@ -403,15 +379,13 @@ class SimilarImagesApp:
         self._query_photo = None
         self._search = None
 
-        self.methods = {m.title: m for m in (Histogram(), LBT(), LCVBP(), ORB(), PHash(), ResNet())}
+        self.methods = {m.title: m for m in (Histogram(), LBP(), ORB(), PHash(), ResNet())}
 
         self._setup_style()
         self._build_ui()
         self._bind_keys()
         self._refresh_all()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
-
-    # ---------- wygląd ----------
 
     def _setup_style(self):
         c = COLORS
@@ -472,8 +446,6 @@ class SimilarImagesApp:
     def px(self, value):
         return int(value * self.scale)
 
-    # ---------- budowa interfejsu ----------
-
     def _build_ui(self):
         self.root.columnconfigure(1, weight=1)
         self.root.rowconfigure(0, weight=1)
@@ -499,7 +471,6 @@ class SimilarImagesApp:
         self.lbl_status.grid(row=1, column=0, columnspan=2, sticky="ew")
 
     def _init_sash(self, event):
-        # Pozycję separatora ustawiamy dopiero, gdy panel ma już realną szerokość
         if event.width > 100:
             self._pane.unbind("<Configure>")
             self._pane.sashpos(0, int(event.width * 0.55))
@@ -511,13 +482,11 @@ class SimilarImagesApp:
     def _build_sidebar(self, parent):
         wrap = self.px(270)
 
-        # --- Baza zdjęć ---
         self._section(parent, "1. Baza zdjęć", first=True)
         ttk.Button(parent, text="Otwórz folder…", command=self.load_folder).pack(fill=tk.X)
         self.lbl_folder = ttk.Label(parent, style="SideMuted.TLabel", wraplength=wrap)
         self.lbl_folder.pack(anchor=tk.W, pady=(self.px(4), 0))
 
-        # --- Obraz wzorcowy ---
         self._section(parent, "2. Obraz wzorcowy")
         box = tk.Frame(parent, bg=COLORS["preview_bg"], width=wrap, height=self.px(150))
         box.pack(fill=tk.X)
@@ -536,20 +505,16 @@ class SimilarImagesApp:
         ttk.Button(row, text="Z pliku…", command=self.choose_query_file).grid(row=0, column=1, sticky="ew",
                                                                               padx=(self.px(3), 0))
 
-        # --- Metoda ---
         self._section(parent, "3. Metoda i parametry")
         self.method_var = tk.StringVar(value=next(iter(self.methods)))
         cb = ttk.Combobox(parent, textvariable=self.method_var, values=list(self.methods), state="readonly")
         cb.pack(fill=tk.X)
         cb.bind("<<ComboboxSelected>>", lambda e: self.on_method_change())
-        self.lbl_method_desc = ttk.Label(parent, style="SideMuted.TLabel", wraplength=wrap, justify=tk.LEFT)
-        self.lbl_method_desc.pack(anchor=tk.W, fill=tk.X, pady=(self.px(6), self.px(6)))
         self.params_frame = ttk.Frame(parent, style="Side.TFrame")
-        self.params_frame.pack(fill=tk.X)
+        self.params_frame.pack(fill=tk.X, pady=(self.px(8), 0))
         self.params_frame.columnconfigure(0, weight=1)
         self.on_method_change()
 
-        # --- Wyszukiwanie (przyklejone do dołu) ---
         bottom = ttk.Frame(parent, style="Side.TFrame")
         bottom.pack(side=tk.BOTTOM, fill=tk.X)
         self.btn_search = ttk.Button(bottom, text="Szukaj podobnych", style="Accent.TButton", command=self.toggle_search)
@@ -586,7 +551,7 @@ class SimilarImagesApp:
         self.btn_next_img.pack(side=tk.RIGHT)
         mid = ttk.Frame(foot, style="Card.TFrame")
         mid.pack(side=tk.TOP)
-        self.btn_set_query = ttk.Button(mid, text="★  Ustaw jako wzorzec", command=lambda: self.set_query(self.preview_path))
+        self.btn_set_query = ttk.Button(mid, text="Ustaw jako wzorzec", command=lambda: self.set_query(self.preview_path))
         self.btn_set_query.pack(side=tk.LEFT, padx=self.px(4))
         self.btn_open_ext = ttk.Button(mid, text="Otwórz plik", command=self.open_preview_external)
         self.btn_open_ext.pack(side=tk.LEFT, padx=self.px(4))
@@ -644,11 +609,9 @@ class SimilarImagesApp:
 
     @staticmethod
     def _nav_key(event, action):
-        if isinstance(event.widget, (tk.Entry, ttk.Entry)):  # Spinbox/Combobox dziedziczą po ttk.Entry
+        if isinstance(event.widget, (tk.Entry, ttk.Entry)):
             return
         action()
-
-    # ---------- metody / parametry ----------
 
     def current_method(self):
         return self.methods[self.method_var.get()]
@@ -656,11 +619,7 @@ class SimilarImagesApp:
     def on_method_change(self):
         for w in self.params_frame.winfo_children():
             w.destroy()
-        method = self.current_method()
-        self.lbl_method_desc.config(text=method.description)
-        method.build_params(self.params_frame)
-
-    # ---------- folder i wzorzec ----------
+        self.current_method().build_params(self.params_frame)
 
     def load_folder(self):
         if self._search:
@@ -710,12 +669,10 @@ class SimilarImagesApp:
         self._update_tile_styles()
         self._refresh_controls()
 
-    # ---------- podgląd ----------
-
     @staticmethod
     def _open_image(path, max_size):
         img = PILImage.open(path)
-        img.draft("RGB", max_size)  # szybkie dekodowanie JPEG w niższej rozdzielczości
+        img.draft("RGB", max_size)
         img = ImageOps.exif_transpose(img)
         if img.mode not in ("RGB", "RGBA"):
             img = img.convert("RGB")
@@ -730,12 +687,10 @@ class SimilarImagesApp:
             try:
                 with PILImage.open(path) as raw:
                     w, h = raw.size
-                    # Orientacje EXIF 5–8 oznaczają obrót o 90° – zamieniamy wymiary
                     self._preview_dims = (h, w) if raw.getexif().get(0x0112) in (5, 6, 7, 8) else (w, h)
                 self._preview_pil = self._open_image(path, (2000, 2000))
             except Exception as e:
                 self.lbl_preview.config(image="", text=f"Nie udało się wczytać obrazu:\n{e}")
-        # Przejdź na stronę, na której jest obraz
         if path in self.images:
             page = self.images.index(path) // self.PAGE_SIZE
             if page != self.page:
@@ -760,7 +715,7 @@ class SimilarImagesApp:
         if self._preview_dims:
             parts.append(f"{self._preview_dims[0]}×{self._preview_dims[1]} px")
         if same_file(path, self.query_path):
-            parts.append("★ obraz wzorcowy")
+            parts.append("obraz wzorcowy")
         elif path in self.ranks:
             info = self.results_info
             parts.append(f"miejsce #{self.ranks[path]}  ·  wynik {format_score(self.scores[path])} "
@@ -805,8 +760,6 @@ class SimilarImagesApp:
             except Exception as e:
                 messagebox.showerror("Błąd", f"Nie udało się otworzyć pliku:\n{e}")
 
-    # ---------- galeria ----------
-
     def page_count(self):
         return max(1, math.ceil(len(self.images) / self.PAGE_SIZE))
 
@@ -841,7 +794,6 @@ class SimilarImagesApp:
         tile = tk.Frame(self.gallery_inner, bg=c["card"], highlightthickness=self.px(2), cursor="hand2")
         if self._blank_thumb is None:
             self._blank_thumb = tk.PhotoImage(width=self.thumb_px, height=self.thumb_px)
-        # Z obrazem width/height są w pikselach – kafelki mają stały rozmiar niezależnie od proporcji zdjęcia
         img = tk.Label(tile, bg=c["bg"], width=self.thumb_px, height=self.thumb_px, compound=tk.CENTER,
                        image=self._thumb_cache.get(path, self._blank_thumb), fg=c["muted"])
         if path not in self._thumb_cache:
@@ -857,7 +809,7 @@ class SimilarImagesApp:
 
     def _caption(self, path):
         if same_file(path, self.query_path) and self.results_info:
-            return "★ wzorzec"
+            return "wzorzec"
         if path in self.ranks:
             return f"#{self.ranks[path]}  ·  {format_score(self.scores[path])}"
         if path in self.failed:
@@ -944,8 +896,6 @@ class SimilarImagesApp:
             delta = -int(event.delta / 120) or (-1 if event.delta > 0 else 1)
         self.canvas.yview_scroll(delta * 2, "units")
 
-    # ---------- wyszukiwanie ----------
-
     def toggle_search(self):
         if self._search:
             self.cancel_search()
@@ -992,7 +942,7 @@ class SimilarImagesApp:
     @staticmethod
     def _search_worker(factory, query_path, paths, cancel, out):
         prepare = getattr(factory, "prepare", None)
-        if prepare:  # np. załadowanie modelu sieci neuronowej
+        if prepare:
             out.put(("status", getattr(factory, "status", "Przygotowanie…")))
             try:
                 prepare()
@@ -1032,7 +982,7 @@ class SimilarImagesApp:
                     s["status"] = msg[1]
                 elif msg[0] == "ready":
                     s["status"] = None
-                    s["start"] = time.perf_counter()  # czas pozostały szacujemy bez ładowania modelu
+                    s["start"] = time.perf_counter()
                 else:
                     done = msg
                     break
@@ -1112,8 +1062,6 @@ class SimilarImagesApp:
     def _fmt_seconds(sec):
         return f"{sec:.1f} s" if sec < 60 else f"{int(sec // 60)} min {int(sec % 60)} s"
 
-    # ---------- odświeżanie stanu ----------
-
     def set_status(self, text):
         self.lbl_status.config(text=text)
 
@@ -1129,25 +1077,21 @@ class SimilarImagesApp:
         def state(cond):
             return ["!disabled"] if cond else ["disabled"]
 
-        # Folder
         if self.folder:
             self.lbl_folder.config(text=f"{shorten(self.folder, 60)}\n{len(self.all_images)} obrazów")
         else:
             self.lbl_folder.config(text="Nie wybrano folderu")
 
-        # Wyszukiwanie
         self.btn_search.config(text="Anuluj  (Esc)" if searching else "Szukaj podobnych  (Enter)")
         self.btn_search.state(state(searching or has_images))
         self.btn_use_preview.state(state(self.preview_path and not same_file(self.preview_path, self.query_path)))
         self.btn_set_query.state(state(self.preview_path and not same_file(self.preview_path, self.query_path)))
         self.btn_open_ext.state(state(self.preview_path))
 
-        # Nawigacja po obrazach
         idx = self.images.index(self.preview_path) if self.preview_path in self.images else -1
         self.btn_prev_img.state(state(idx > 0))
         self.btn_next_img.state(state(0 <= idx < len(self.images) - 1))
 
-        # Strony
         pages = self.page_count()
         self.lbl_page.config(text=f"Strona {self.page + 1} / {pages}" if has_images else "—")
         for btn in (self.btn_first, self.btn_prev):
@@ -1155,7 +1099,6 @@ class SimilarImagesApp:
         for btn in (self.btn_next, self.btn_last):
             btn.state(state(self.page < pages - 1))
 
-        # Opis galerii
         self.btn_clear.state(state(self.results_info is not None and not searching))
         if self.results_info:
             info = self.results_info
